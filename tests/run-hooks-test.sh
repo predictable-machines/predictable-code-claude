@@ -369,6 +369,51 @@ run_hook fix-gate.sh stop-hook-active.json
 contains "$OUT" '"decision": "block"'
 check "fix-gate blocked before but the code changed -> blocks again" $?
 
+# A FALSE POSITIVE THE AGENT REPORTED (#3360): `predictable report` accepted it and left a claim
+# under the database root, so the still-reported finding no longer holds the turn.
+fp_claim() { # dir fqn vc
+  mkdir -p "$1"
+  printf '{"finding":{"fqn":"%s","vc":"%s","category":null},"title":"t","why":"w","digest":"d","state":"recorded","number":null,"url":null,"payload":null}' \
+    "$2" "$3" >"$1/c1.json"
+}
+
+fresh_data
+fix_target
+reported reported "a complete sync still reports it" d1
+fp_claim "$CLAUDE_PROJECT_DIR/.predictable-code/fixes/false-positives" Code.cards.totalUnits il1.null-dereference
+run_hook fix-gate.sh stop.json
+rc=1
+[ -z "$OUT" ] && [ "$CODE" -eq 0 ] && rc=0
+check "fix-gate reported, its false positive accepted -> the turn may end" "$rc" "got: $OUT"
+
+fresh_data
+fix_target
+reported reported "a complete sync still reports it" d1
+fp_claim "$CLAUDE_PROJECT_DIR/.predictable-code/fixes/false-positives" Code.cards.other il1.null-dereference
+run_hook fix-gate.sh stop.json
+contains "$OUT" '"decision": "block"'
+check "fix-gate: a claim about ANOTHER finding releases nothing" $?
+
+fresh_data
+fix_target
+reported regressed "gone, but introduced others" d1 '"Code.cards.lastUnits|il1.x"'
+fp_claim "$CLAUDE_PROJECT_DIR/.predictable-code/fixes/false-positives" Code.cards.totalUnits il1.null-dereference
+run_hook fix-gate.sh stop.json
+contains "$OUT" '"decision": "block"'
+check "fix-gate: a regression still blocks, whatever was reported" $?
+
+fresh_data
+fix_target
+reported reported "a complete sync still reports it" d1
+PREDICTABLE_FIX_PATH="$CLAUDE_PROJECT_DIR/.predictable-code/main/.predictable-code"
+export PREDICTABLE_FIX_PATH
+fp_claim "$CLAUDE_PROJECT_DIR/.predictable-code/fixes/false-positives" Code.cards.totalUnits il1.null-dereference
+run_hook fix-gate.sh stop.json
+rc=1
+[ -z "$OUT" ] && [ "$CODE" -eq 0 ] && rc=0
+check "fix-gate finds the claim at the database root of a branch's state dir" "$rc" "got: $OUT"
+unset PREDICTABLE_FIX_PATH
+
 fresh_data
 fix_target
 STUB_FAIL=1 run_hook fix-gate.sh stop.json
