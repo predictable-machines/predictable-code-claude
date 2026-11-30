@@ -12,12 +12,58 @@
 #
 # It never traps a session:
 #   - a check that cannot run (no binary, no answer) lets the turn end — the driver decides;
+#   - a finding the agent showed is NOT a defect lets the turn end once `predictable report --kind
+#     false-positive` ACCEPTED its report (#3360): the analysis still reports it, by design, and the
+#     driver — not this gate — ends the fix `false-positive` on its own evidence (the accepted claim
+#     and the code left as it was). The claim is the file `predictable report` writes under the
+#     database root's `fixes/false-positives/`, matched here by the finding it names;
 #   - a second stop with NOTHING changed since the last block lets the turn end — the agent has
 #     nothing new to try in this turn, and the driver's own rule decides whether it is stuck.
 
 self_dir=$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)
 # shellcheck source=scripts/lib.sh
 . "$self_dir/lib.sh"
+
+# The database root the fix's state lives in, as the CLI decides it (`StateLayout.databaseRootOf`):
+# for `<repo>/.predictable-code/<branch>/.predictable-code`, the first `.predictable-code`; for any
+# other state directory, the directory itself. Without PREDICTABLE_FIX_PATH, the project's own.
+pc_fix_database_root() {
+  base="${PREDICTABLE_FIX_PATH:-}"
+  if [ -z "$base" ]; then
+    printf '%s/.predictable-code' "$(pc_project_dir)"
+    return
+  fi
+  case "$base" in
+    /*) ;;
+    *) base="$(pc_project_dir)/$base" ;;
+  esac
+  base="${base%/}"
+  case "$base" in
+    */.predictable-code/*/.predictable-code)
+      printf '%s/.predictable-code' "${base%%/.predictable-code/*}"
+      ;;
+    *) printf '%s' "$base" ;;
+  esac
+}
+
+# Whether `predictable report` accepted a false-positive report about this finding (#3360): a claim
+# under `fixes/false-positives/` naming its fqn and its tag (the vc, else the category — the CLI's
+# key rule, which matches a tag given as either).
+pc_false_positive_claimed() {
+  claims="$(pc_fix_database_root)/fixes/false-positives"
+  [ -d "$claims" ] || return 1
+  for claim in "$claims"/*.json; do
+    [ -f "$claim" ] || continue
+    if jq -e --arg fqn "$1" --arg vc "$2" --arg cat "$3" '
+        (.finding.fqn == $fqn) and
+        ((.finding.vc // .finding.category // "") as $tag
+          | $tag != "" and ($tag == $vc or $tag == $cat))
+      ' "$claim" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 stdin_json=$(mktemp 2>/dev/null || echo "/tmp/pc-fix-gate.$$")
 cat >"$stdin_json"
@@ -74,6 +120,15 @@ fi
 if [ "$verdict" = "gone" ]; then
   rm -f "$last_digest_file" 2>/dev/null || true
   pc_log Stop fix-gate gone
+  cleanup
+  exit 0
+fi
+# THE AGENT SHOWED IT IS NOT A DEFECT, and Predictable accepted the report: nothing to fix, so the
+# turn ends here and the driver decides. Only for a finding still reported — a regression is the
+# agent's own change, which a report about the original finding does not answer.
+if [ "$verdict" = "reported" ] && pc_false_positive_claimed "$fqn" "$vc" "$category"; then
+  rm -f "$last_digest_file" 2>/dev/null || true
+  pc_log Stop fix-gate released-false-positive
   cleanup
   exit 0
 fi
