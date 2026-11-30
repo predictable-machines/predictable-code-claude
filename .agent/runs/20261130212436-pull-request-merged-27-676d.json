@@ -1,0 +1,30 @@
+{
+  "id": "20261130212436-pull-request-merged-27-676d",
+  "event": {
+    "kind": "pull-request-merged",
+    "number": 27,
+    "title": "Fix gate: release the turn once Predictable accepted the agent's false-positive report",
+    "author": "raulraja",
+    "url": "https://github.com/predictable-machines/predictable-code-claude/pull/27",
+    "ref": "main",
+    "sha": "db956d7b9c7f8da95e97e0fbd62e589808aebfc2",
+    "body": "Part of predictable-machines/predictable-code#3360, merged in predictable-machines/predictable-code#3367.\n\nAn agent that shows a finding is not a defect changes nothing and files `predictable report --kind false-positive`. The analysis still reports that finding by design, so this Stop hook blocked the turn. It now lets the turn end when `predictable report` has accepted a false-positive report for that finding. The `predictable fix` driver still decides the outcome on its own evidence: the accepted claim, and code the fix left as it was.\n\n- `scripts/fix-gate.sh`: looks under the database root's `fixes/false-positives/` for a claim naming the finding, by its fqn and its tag (vc, else category). The database root follows the CLI's `StateLayout.databaseRootOf` rule, from `PREDICTABLE_FIX_PATH` or the project's own `.predictable-code`. It applies only when the verdict is `reported`: a regression still blocks.\n- `tests/run-hooks-test.sh`: 4 new cases. An accepted claim releases the turn; a claim about another finding releases nothing; a regression still blocks; the claim is found at the database root of a branch's state directory.\n- `README.md`: the Stop row says when the gate lets the turn end.\n\n`make test-plugin`: 107 pass. `make lint` is clean.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "defaultBranch": "main"
+  },
+  "state": "not-acted",
+  "reason": "Pull request merged is not an event the agent reacts to",
+  "instructions": {
+    "agent": "",
+    "person": ""
+  },
+  "labels": null,
+  "openPullRequests": null,
+  "notices": [],
+  "messages": [],
+  "actions": [],
+  "title": null,
+  "summary": null,
+  "runUrl": null,
+  "startedAt": "2026-11-30T21:24:36.182Z",
+  "updatedAt": "2026-11-30T21:24:36.182Z"
+}
