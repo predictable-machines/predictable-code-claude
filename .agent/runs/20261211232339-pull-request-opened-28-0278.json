@@ -1,0 +1,30 @@
+{
+  "id": "20261211232339-pull-request-opened-28-0278",
+  "event": {
+    "kind": "pull-request-opened",
+    "number": 28,
+    "title": "A session-start sync only when a check is owed, and none in a driver's session",
+    "author": "raulraja",
+    "url": "https://github.com/predictable-machines/predictable-code-claude/pull/28",
+    "ref": "sync-only-when-owed",
+    "sha": "d76fe0af5b17fb953faf87e9cff7dad5eb5b92f8",
+    "body": "The `SessionStart` hook started a sync in every new session and told the agent to attach one on its first turn, whatever the state of the analysis. Seen on a real `predictable workflow new` build (predictable-code#3783): the agent spent its first action on a sync of a project with no source, and repeated \"sync finished, no source code detected\" on every one of ten rounds, because `status-context` said it on every prompt.\n\n## What changes\n\n- **A check only when one is owed**, decided from what the product recorded and never by running it (`pc_sync_owed`): no analysis on file for this checkout (`<db>/<branch>/.analysis.json`), one of another commit, or source changed since (tracked or new; the plugin's own `.claude/` and the database left out). The analysis on file being this checkout's starts nothing, and the agent is told so once. When a check is owed, the instruction says why.\n- **Nothing in a session a Predictable driver started** (`pc_driver_session`: `PREDICTABLE_AGENT_DEPTH`, the engine's own recursion mark, set for a workflow build, a fix, an agent run): no session-start sync, no attach request, no verdict line on every prompt, no turn-end sync. The driver owns that project.\n\n## Test plan\n\n- `make test-plugin-hooks`: nine new cases (a driver's session across the three hooks; analysis of HEAD on a clean tree; another commit; source changed; only `.claude/` written; a new source file; no analysis at all), 116 passing\n- `make lint` (shellcheck), `make test-plugin-validate`\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+    "defaultBranch": "main"
+  },
+  "state": "not-acted",
+  "reason": "Pull request opened is not an event the agent reacts to",
+  "instructions": {
+    "agent": "",
+    "person": ""
+  },
+  "labels": null,
+  "openPullRequests": null,
+  "notices": [],
+  "messages": [],
+  "actions": [],
+  "title": null,
+  "summary": null,
+  "runUrl": null,
+  "startedAt": "2026-12-11T23:23:39.502Z",
+  "updatedAt": "2026-12-11T23:23:39.502Z"
+}
