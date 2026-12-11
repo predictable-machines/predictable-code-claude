@@ -22,6 +22,13 @@ self_dir=$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)
 # shellcheck source=scripts/lib.sh
 . "$self_dir/lib.sh"
 
+# A session a Predictable driver started: the driver owns the project and what is said in
+# it, so this hook adds nothing there — no verdict line on every prompt, no attach request,
+# no turn-end sync.
+if pc_driver_session; then
+  exit 0
+fi
+
 stdin_json=$(mktemp 2>/dev/null || echo "/tmp/pc-sync-run.$$")
 cat >"$stdin_json"
 pc_export_session "$stdin_json"
