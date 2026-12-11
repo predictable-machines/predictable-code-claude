@@ -269,6 +269,61 @@ pc_is_configured() { [ -f "$(pc_config_file)" ]; }
 # same place the CLI takes it (`<basePath>/.sync.lock`).
 pc_sync_lock_file() { printf '%s/.sync.lock' "$(pc_state_dir)"; }
 
+# A SESSION A PREDICTABLE DRIVER STARTED (a workflow build, a fix, an agent run) carries
+# `PREDICTABLE_AGENT_DEPTH`, the engine's own recursion mark. The driver owns that project
+# and decides what runs in it, so the plugin starts no sync of its own there, asks the
+# agent to attach none, and says nothing about the verdict on every prompt.
+pc_driver_session() { [ -n "${PREDICTABLE_AGENT_DEPTH:-}" ]; }
+
+# The record the product keeps of the branch's last analysis: `<db>/<branch>/.analysis.json`
+# when the database is a git worktree, else beside the state.
+pc_analysis_record() {
+  _pc_rec_state="$(pc_state_dir)"
+  case "$_pc_rec_state" in
+    */.predictable-code/*/.predictable-code)
+      printf '%s/.analysis.json' "$(dirname "$_pc_rec_state")"
+      ;;
+    *)
+      printf '%s/.analysis.json' "$_pc_rec_state"
+      ;;
+  esac
+}
+
+# WHETHER A CHECK IS OWED, decided from what the product recorded and never by running it:
+# owed when there is no analysis on file for this checkout, when the one on file is of
+# another commit, or when source changed since (tracked or new; the plugin's own `.claude/`
+# and the database left out). A record that cannot be read owes a check. Prints why on
+# stdout and returns 0 when owed; returns 1, printing nothing, when the analysis on file
+# is this checkout's.
+pc_sync_owed() {
+  _pc_rec="$(pc_analysis_record)"
+  if [ ! -f "$_pc_rec" ]; then
+    printf 'no analysis on file for this checkout'
+    return 0
+  fi
+  if ! pc_have_jq; then
+    printf 'the analysis record could not be read'
+    return 0
+  fi
+  _pc_analysed="$(jq -r '.analysedCommit // ""' "$_pc_rec" 2>/dev/null || printf '')"
+  _pc_head="$(git -C "$(pc_project_dir)" rev-parse HEAD 2>/dev/null || printf '')"
+  if [ -z "$_pc_analysed" ] || [ -z "$_pc_head" ]; then
+    printf 'the analysis record names no commit'
+    return 0
+  fi
+  if [ "$_pc_analysed" != "$_pc_head" ]; then
+    printf 'the analysis on file is of %s, the checkout is at %s' \
+      "$(printf '%.7s' "$_pc_analysed")" "$(printf '%.7s' "$_pc_head")"
+    return 0
+  fi
+  _pc_changed="$(git -C "$(pc_project_dir)" status --porcelain -- . ':!.claude' ':!.predictable-code' 2>/dev/null | head -n 1)"
+  if [ -n "$_pc_changed" ]; then
+    printf 'source changed since the analysis'
+    return 0
+  fi
+  return 1
+}
+
 # The pid a lock record names, or nothing when the record cannot be read. The CLI
 # CREATES the lock file and only then writes its record into it, so a reader can meet
 # an empty or half-written file — a sync starting, not a lock nobody holds.
