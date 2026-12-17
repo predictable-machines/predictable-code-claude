@@ -35,11 +35,14 @@
 # The stamp below is how the Control Center knows whether this repository is running a
 # current copy. It is compared as a NUMBER, never as a diff, so your own edits to this
 # file — a bigger `runner:`, a different `heap_mb` — are yours and are left alone.
-# predictable-workflow-version: 94
+# predictable-workflow-version: 119
 name: Predictable Code
 # EACH RUN NAMES ITS TARGET (v94, #2917), so the Control Center finds the run a dispatch started
 # among several started together — a crew's agents dispatch side by side (`RUN_TITLE_PREFIX`).
-run-name: ${{ format('Predictable Code · {0} · {1}', inputs.command || 'sync', inputs.target || '-') }}
+# A RUN ON A BRANCH OTHER THAN THE DEFAULT NAMES THAT BRANCH too (v102): it is dispatched on the
+# default branch (see `branch` below), so GitHub's `head_branch` no longer says which branch it works
+# on, and the Control Center matches a dispatch to its run by the branch its title names.
+run-name: ${{ format('Predictable Code · {0} · {1}{2}', inputs.command || 'sync', inputs.target || '-', inputs.branch != '' && format(' · {0}', inputs.branch) || '') }}
 
 on:
   workflow_dispatch:
@@ -213,6 +216,18 @@ on:
         required: false
         default: ""
         type: string
+      branch:
+        # THE BRANCH THIS RUN WORKS ON, when it is not the one it was dispatched on (v102). Every run
+        # is dispatched on the DEFAULT branch, because `workflow_dispatch` runs the workflow file AS IT
+        # IS ON THE DISPATCHED REF: a review, an agent session or a spec check dispatched on a pull
+        # request's own branch ran that branch's copy of this file — as old as the branch — and a
+        # session on a branch cut before v97 got no GitHub token, so it could not even fetch the
+        # blobs a merge of the default branch needed. Dispatched here, the newest copy always runs,
+        # and it checks this branch out. Empty: the dispatched branch itself.
+        description: "The branch to check out and work on, when it is not the branch the run was dispatched on (a pull request's head for review and agent, a spec's branch for a spec check). Empty for the dispatched branch."
+        required: false
+        default: ""
+        type: string
       heap_mb:
         # Only useful together with a bigger runner, for the reason above. Empty means
         # the product decides from the memory it can actually see, which is the right
@@ -220,6 +235,14 @@ on:
         description: "Override the tsc front end V8 old-space budget, in MB. Leave empty to let the run size it from measured headroom."
         required: false
         default: ""
+        type: string
+      database:
+        # WHICH DATABASE THE RUN WRITES (v101, #3096): production's, unless the Control Center that
+        # dispatched it is staging (or a plane like it), which keeps its own so the two never mix
+        # one repository's analyses. Sent only by such a plane.
+        description: "Database branch to read and publish (set by the Control Center)"
+        required: false
+        default: "predictable-code-database"
         type: string
 
 # Least privilege, and each one is load-bearing:
@@ -231,6 +254,9 @@ permissions:
   contents: write
   id-token: write
   pull-requests: write
+  # v111 (#3711): an analysis uploads its findings to code scanning, so GitHub's Security tab and a
+  # pull request's annotations show them.
+  security-events: write
 
 # One run at a time per ref, whatever it is. Two syncs in one tree is a documented
 # hazard, and so is a fix beside a sync — the fix's own edits leave a sync running as it
@@ -243,7 +269,9 @@ permissions:
 # newer one queues, so a third agent cancelled the one queued before it. The `agent` verb's group is
 # its own run's target; every other verb keeps the branch's one slot.
 concurrency:
-  group: ${{ inputs.command == 'agent' && format('predictable-agent-{0}', inputs.target) || format('predictable-{0}', github.ref) }}
+  # Keyed by the branch the run WORKS on (v102): every run is dispatched on the default branch now,
+  # and a review of a pull request must not wait behind an analysis of the default branch.
+  group: ${{ inputs.command == 'agent' && format('predictable-agent-{0}', inputs.target) || format('predictable-{0}', inputs.branch != '' && format('refs/heads/{0}', inputs.branch) || github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -258,6 +286,12 @@ jobs:
     # a verb that calls a model in-process is costed like an agent driver's session.
     env:
       PREDICTABLE_REPORT_SPEND: "1"
+      # THE BRANCH THIS RUN WORKS ON (v102): the `branch` input, else the dispatched branch. Every
+      # step reads this, never `GITHUB_REF_NAME`, which is the branch the run was DISPATCHED on — the
+      # default branch, for a run on any other. Its commit is `PC_SHA`, set once it is checked out.
+      PC_BRANCH: ${{ inputs.branch != '' && inputs.branch || github.ref_name }}
+      # Read once by every `predictable` this job runs (`StateLayout.resolveDataBranch`, v101).
+      PREDICTABLE_DATABASE_BRANCH: ${{ inputs.database || 'predictable-code-database' }}
 
     steps:
       # WHEN THIS JOB STARTED, before anything else spends its hour (#2264). A description run
@@ -511,7 +545,7 @@ jobs:
             # clone happening at all.
             # A REVIEW (#2367) gets it too: the verified fix it stacks is the Fix All driver's session.
             # And the REPOSITORY AGENT (#2599), whose session is given the plugin to use as it needs.
-            if [ "${PC_COMMAND}" = "fix-agent" ] || [ "${PC_COMMAND}" = "fix-all-agent" ] || [ "${PC_COMMAND}" = "spec-implement" ] || [ "${PC_COMMAND}" = "plugins-discover" ] || [ "${PC_COMMAND}" = "review" ] || [ "${PC_COMMAND}" = "agent" ]; then
+            if [ "${PC_COMMAND}" = "fix-agent" ] || [ "${PC_COMMAND}" = "fix-all-agent" ] || [ "${PC_COMMAND}" = "spec-implement" ] || [ "${PC_COMMAND}" = "spec-generate" ] || [ "${PC_COMMAND}" = "plugins-discover" ] || [ "${PC_COMMAND}" = "review" ] || [ "${PC_COMMAND}" = "agent" ]; then
               PLUGIN_ROOT="${RUNNER_TEMP}/predictable-plugin"
               mkdir -p "$PLUGIN_ROOT"
               PLUGIN_RESPONSE=$(curl -sS --fail-with-body \
@@ -585,6 +619,15 @@ jobs:
           # need — a merge-base checked out for a review, a branch a fix continues — is fetched on
           # demand through the credentials this checkout keeps, so nothing reads differently.
           filter: blob:none
+          # THE BRANCH THIS RUN WORKS ON (v102); empty checks out the dispatched commit, as before.
+          ref: ${{ inputs.branch }}
+
+      # THE COMMIT THIS RUN WORKS ON (v102), read off the checkout: `GITHUB_SHA` is the DISPATCHED
+      # commit, the default branch's head for a run on any other branch. Every step reads this.
+      - name: Note the commit this run works on
+        run: |
+          set -euo pipefail
+          echo "PC_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Check the configured engine
         id: engine
@@ -660,7 +703,7 @@ jobs:
             {
               echo "### OpenCode inference is temporarily unavailable"
               echo
-              echo 'This repository'"'"'s configuration (`project.json` on the `predictable-code-database` branch) selects **OpenCode** for inference. A hosted '"${PC_COMMAND}"' does not run on it yet: OpenCode still reads memory files (`CLAUDE.md`) the model must not see in what it writes, and isolating it is tracked in #2239.'
+              echo 'This repository'"'"'s configuration (`project.json` on the `'"${PREDICTABLE_DATABASE_BRANCH:-predictable-code-database}"'` branch) selects **OpenCode** for inference. A hosted '"${PC_COMMAND}"' does not run on it yet: OpenCode still reads memory files (`CLAUDE.md`) the model must not see in what it writes, and isolating it is tracked in #2239.'
               echo
               echo 'Switch inference to Claude Code, GitHub Copilot or Codex (`predictable settings inference-engine set claude <model>`), each of which runs isolated, and run it again.'
             } >> "$GITHUB_STEP_SUMMARY"
@@ -858,7 +901,7 @@ jobs:
       # its install fetches from the registry instead.
       - name: Restore the dependency stores
         id: depcache
-        if: contains(fromJSON('["sync","fix","fix-agent","fix-all-agent","autofix","spec-implement","plugins-discover","review","agent"]'), inputs.command)
+        if: contains(fromJSON('["sync","fix","fix-agent","fix-all-agent","autofix","spec-generate","spec-implement","plugins-discover","review","agent"]'), inputs.command)
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -1031,13 +1074,13 @@ jobs:
           RESTORE="${RUNNER_TEMP:-/tmp}/pc-restore.sh"
           cat > "$RESTORE" <<'PC_RESTORE'
           set -euo pipefail
-          ENTRY=".predictable-code/${GITHUB_REF_NAME}"
+          ENTRY=".predictable-code/${PC_BRANCH}"
           # A CONTINUED BRANCH READS THE ANALYSIS THIS RUN WAS DISPATCHED ON. `predictable` works on
           # the entry of the branch CHECKED OUT, and the spec step may check out a spec's or a fix's
           # branch that has no analysis of its own: it gets a copy of the dispatched branch's, here
           # only — nothing but a sync publishes, and a fix's re-analysis replaces it.
           CODE_BRANCH=$(git symbolic-ref --quiet --short HEAD || true)
-          if [ -n "$CODE_BRANCH" ] && [ "$CODE_BRANCH" != "${GITHUB_REF_NAME}" ] && [ -d "$ENTRY" ] \
+          if [ -n "$CODE_BRANCH" ] && [ "$CODE_BRANCH" != "${PC_BRANCH}" ] && [ -d "$ENTRY" ] \
             && [ ! -e ".predictable-code/${CODE_BRANCH}/.analysis.json" ]; then
             mkdir -p ".predictable-code/${CODE_BRANCH}"
             cp -R "${ENTRY}/." ".predictable-code/${CODE_BRANCH}/"
@@ -1061,7 +1104,7 @@ jobs:
           done
           PC_RESTORE
 
-          STATE=".predictable-code/${GITHUB_REF_NAME}/.predictable-code"
+          STATE=".predictable-code/${PC_BRANCH}/.predictable-code"
           FOUND=""
           [ -f "$STATE/schema-hash" ] && FOUND=$(tr -d '[:space:]' < "$STATE/schema-hash")
 
@@ -1076,7 +1119,7 @@ jobs:
             if [ -n "${EXPECTED:-}" ] && [ "$FOUND" = "${EXPECTED}" ] && [ -f "$STATE/specs/.data/summary.json" ]; then
               PC_REPUBLISH=compile
             else
-              echo "::notice::the analysis of ${GITHUB_REF_NAME} was not written by this build (found '${FOUND:-none}', expected '${EXPECTED:-unknown}'), so it cannot be republished; this run analyses the branch instead"
+              echo "::notice::the analysis of ${PC_BRANCH} was not written by this build (found '${FOUND:-none}', expected '${EXPECTED:-unknown}'), so it cannot be republished; this run analyses the branch instead"
               PC_REPUBLISH=analyse
             fi
             echo "PC_REPUBLISH=${PC_REPUBLISH}" >> "${GITHUB_ENV:-/dev/null}"
@@ -1242,7 +1285,7 @@ jobs:
               | jq -r '.[0] // empty' 2>/dev/null || true)
             PRE_SPEC_FILE=$(spec_in_checkout "$PRE_ABS" || true)
             [ -n "$PRE_SPEC_FILE" ] || {
-              echo "::error::no spec ${PC_TARGET} on ${GITHUB_REF_NAME}${WANT:+ or on ${WANT}}; it cannot be implemented"
+              echo "::error::no spec ${PC_TARGET} on ${PC_BRANCH}${WANT:+ or on ${WANT}}; it cannot be implemented"
               exit 1
             }
             if [ "$CONTINUED" = yes ] && [ "$(spec_branch_for "$PRE_SPEC_FILE")" != "$WANT" ]; then
@@ -1442,16 +1485,20 @@ jobs:
           fi
           rm -rf "$pc_home"
 
+      # NOT FOR A DESCRIPTION RUN (v106): `spec-fill-descriptions` reads the published analysis and
+      # asks a model; it analyses nothing and builds no Lean, so restoring and keeping the analysis's
+      # reuse store and the Lean workspaces cost it about two minutes of a thirteen-minute run.
       - name: Restore what the last analysis can reuse
+        if: inputs.command != 'spec-fill-descriptions'
         uses: actions/cache/restore@v5
         with:
           path: |
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.ts-frontend-cache
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.property-check/run-cache
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.analysis-cache
-          key: predictable-reuse-${{ github.ref_name }}-${{ github.run_id }}
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.ts-frontend-cache
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.property-check/run-cache
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.analysis-cache
+          key: predictable-reuse-${{ env.PC_BRANCH }}-${{ github.run_id }}
           restore-keys: |
-            predictable-reuse-${{ github.ref_name }}-
+            predictable-reuse-${{ env.PC_BRANCH }}-
             predictable-reuse-
 
       - name: Wait for the runner's disk
@@ -1481,18 +1528,20 @@ jobs:
       # subdirectory has its `.lake/` below the workspace's root.
       - name: Restore the Lean workspaces
         id: leanws
+        if: inputs.command != 'spec-fill-descriptions'
         uses: actions/cache/restore@v5
         with:
           path: |
             ${{ runner.temp }}/predictable-lean-workspaces
             !${{ runner.temp }}/predictable-lean-workspaces/**/.lake/packages
-          key: predictable-lean-ws-${{ github.ref_name }}-
+          key: predictable-lean-ws-${{ env.PC_BRANCH }}-
           restore-keys: |
-            predictable-lean-ws-${{ github.ref_name }}-
+            predictable-lean-ws-${{ env.PC_BRANCH }}-
             predictable-lean-ws-
 
       - name: Restore the Lean dependencies
         id: leanpkgs
+        if: inputs.command != 'spec-fill-descriptions'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/predictable-lean-workspaces/**/.lake/packages
@@ -1521,6 +1570,9 @@ jobs:
           # most important of the three to keep out of the script text.
           PC_TARGET: ${{ inputs.target }}
           PC_PROMPT: ${{ inputs.prompt }}
+          # The repository's default branch (v117): capability work continued on its `…/wip` branch
+          # proposes the whole feature onto it (`open_agent_proposal`).
+          PC_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # The authoring verbs' free text (#2019) — a name, a description or a requirement
           # sentence. Through the environment for the same reason as the prompt.
           PC_TEXT: ${{ inputs.text }}
@@ -1619,8 +1671,8 @@ jobs:
           # opens each proposal WHILE its session runs (below), and the Propose step everything else.
           # Quoted heredoc: nothing in it is expanded here. Written to the runner's temporary
           # directory, beside the runtime package the Propose step already runs (`launcher.sh`): the
-          # agent's session shares this uid and could rewrite either, which is why the session holds
-          # no credential of its own to act with — see "THE AGENT'S SESSION HOLDS NOTHING" below.
+          # agent's session shares this uid and could rewrite either, which is why no token of this
+          # job's but the one it is given reaches it — see "THE AGENT'S SESSION HOLDS ONE CREDENTIAL" below.
           # ──────────────────────────────────────────────────────────────────────────
           cat > "${RUNNER_TEMP}/pc-propose-helpers.sh" <<'PC_PROPOSE_HELPERS'
           # WHY A PUSH IS WRAPPED AT ALL. A run can do every piece of work correctly and
@@ -1669,11 +1721,11 @@ jobs:
             fi
             cat "${RUNNER_TEMP}/pc-push.err" >&2
             if grep -q "create or update workflow" "${RUNNER_TEMP}/pc-push.err"; then
-              echo "::error::this run started from an older commit, and the Predictable workflow was updated on ${GITHUB_REF_NAME} while it ran; nothing is wrong with what it wrote, but it cannot be pushed from a branch carrying the older workflow file — re-run it and it will push"
+              echo "::error::this run started from an older commit, and the Predictable workflow was updated on ${PC_BRANCH} while it ran; nothing is wrong with what it wrote, but it cannot be pushed from a branch carrying the older workflow file — re-run it and it will push"
               {
                 echo "### What this run wrote could not be pushed"
                 echo
-                echo "This run started before the Predictable workflow on \`${GITHUB_REF_NAME}\` was updated, so its branch carries the older copy of \`.github/workflows/predictable-sync.yml\`. GitHub refuses a push from an app that would change a workflow file, which is the right rule and is why this stopped here."
+                echo "This run started before the Predictable workflow on \`${PC_BRANCH}\` was updated, so its branch carries the older copy of \`.github/workflows/predictable-sync.yml\`. GitHub refuses a push from an app that would change a workflow file, which is the right rule and is why this stopped here."
                 echo
                 # Said of what the run WROTE: only a fix and an authored spec push a branch now, an
                 # analysis is a commit on predictable-code-database and never comes through here.
@@ -1708,7 +1760,7 @@ jobs:
             # `$5` and `$6` (v83, #2691): ANOTHER REPOSITORY an organisation session watches, and its
             # default branch — opened by the plane alone, for this run's own branch there.
             PC_PR_REPO="${5:-}"
-            PC_PR_BASE="${6:-${GITHUB_REF_NAME}}"
+            PC_PR_BASE="${6:-${PC_BRANCH}}"
             case "${4:-}" in
               draft) PC_PR_DRAFT=draft ;;
               hold) PC_PR_HOLD=true ;;
@@ -1760,7 +1812,7 @@ jobs:
               --title "$PC_PR_TITLE" \
               --body-file "$PC_PR_BODY" \
               --head "$PC_PR_HEAD" \
-              --base "${GITHUB_REF_NAME}"
+              --base "${PC_BRANCH}"
           }
 
           # ONE AGENT PROPOSAL, PUSHED AND OPENED (#2599), by the ONE rule both of its openers use —
@@ -1828,15 +1880,19 @@ jobs:
               echo "the proposal ${BRANCH} was named but never committed" >> "$5"
               return 1
             fi
-            if [ "$(git rev-list --count "${GITHUB_SHA}..${BRANCH}")" = "0" ]; then
-              echo "the proposal ${BRANCH} has no commit beyond ${GITHUB_REF_NAME}" >> "$5"
+            if [ "$(git rev-list --count "${PC_SHA}..${BRANCH}")" = "0" ]; then
+              echo "the proposal ${BRANCH} has no commit beyond ${PC_BRANCH}" >> "$5"
               return 1
             fi
             if ! push_or_explain; then
               echo "the proposal ${BRANCH} could not be pushed" >> "$5"
               return 1
             fi
-            PC_AP_OPENED=$(open_pull_request "$BRANCH" "$2" "$3" || true)
+            # CAPABILITY WORK CONTINUED ON ITS WORK IN PROGRESS (v117, #3909) proposes the whole
+            # feature onto the DEFAULT branch, never onto the `…/wip` branch it ran on.
+            PC_AP_ONTO=""
+            case "${PC_BRANCH}" in predictable/agent/*/wip) PC_AP_ONTO="${PC_DEFAULT_BRANCH}" ;; esac
+            PC_AP_OPENED=$(open_pull_request "$BRANCH" "$2" "$3" "" "" "$PC_AP_ONTO" || true)
             printf '%s\n' "$PC_AP_OPENED"
             PC_AP_URL=$(printf '%s\n' "$PC_AP_OPENED" | grep -o 'https://[^ ]*/pull/[0-9][0-9]*' | tail -n 1 || true)
             PC_AP_NUMBER=$(printf '%s' "$PC_AP_URL" | sed -n 's|.*/pull/\([0-9][0-9]*\)$|\1|p')
@@ -2195,7 +2251,7 @@ jobs:
             # A proposal onto the branch this ran on, its title and description bounded as the
             # driver's hold bounds them (`holdProposals`).
             sed -n "$((PC_AGENT_ACTIONS_READ + 1)),${_total}p;${_total}q" "$PC_AGENT_ACTIONS" \
-              | jq -cR --arg base "${GITHUB_REF_NAME}" 'fromjson? | objects
+              | jq -cR --arg base "${PC_BRANCH}" 'fromjson? | objects
                   | select(.kind == "proposal" and (.branch | type) == "string"
                     and (.base == $base or (.repo | type) == "string")
                     and (.title | type) == "string" and (.title | length) > 0 and (.title | length) <= 256
@@ -2228,6 +2284,31 @@ jobs:
             [ -s "${RUNNER_TEMP}/pc-agent-notes-now.txt" ] && cat "${RUNNER_TEMP}/pc-agent-notes-now.txt" >&2
             rm -f "${RUNNER_TEMP}/pc-agent-new.ndjson" "${RUNNER_TEMP}/pc-agent-body-now.md" \
               "${RUNNER_TEMP}/pc-agent-notes-now.txt"
+          }
+
+          # ──────────────────────────────────────────────────────────────────────────
+          # THE SESSION'S GITHUB TOKEN (v97): the agent uses `gh` and `git` FREELY, with the App's
+          # installation token for this repository and every permission the App has there
+          # (`{scope: "gh"}`), minted once by the plane from this job's OIDC token and handed to the
+          # session as `GH_TOKEN` and as git's credential for github.com (below, at the spawn). A
+          # relay that ran each `gh` command in this shell on the session's behalf (v95) timed out
+          # on every call, and a session with no git credential could not even read the blobs a
+          # partial clone leaves out — so a conflict could not be merged.
+          # When the plane gives no token (a run started by hand) the session gets none.
+          # ──────────────────────────────────────────────────────────────────────────
+          pc_gh_token() {
+            PC_GH_TOKEN=""
+            [ -n "${CONTROL_PLANE:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || return 1
+            PC_GH_OIDC=$(curl -sS -m 20 \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${CONTROL_PLANE}" \
+              | jq -r '.value // empty') || return 1
+            [ -n "$PC_GH_OIDC" ] || return 1
+            PC_GH_TOKEN=$(printf '%s' '{"scope":"gh"}' \
+              | curl -sS -m 30 -X POST -H "Authorization: Bearer ${PC_GH_OIDC}" \
+                  -H 'content-type: application/json' --data-binary @- \
+                  "${CONTROL_PLANE}/api/cloud/org-token" | jq -r '.token // empty') || PC_GH_TOKEN=""
+            [ -n "$PC_GH_TOKEN" ]
           }
 
           : > "$RUN_JSON"
@@ -2432,7 +2513,7 @@ jobs:
             # THE COMMIT THIS ATTEMPT STARTED FROM, carried by every continuation's stamp: the
             # default branch may have moved since, and a start recorded on a newer commit would
             # credit the fix with whatever changed between the two.
-            FIX_BASE="$GITHUB_SHA"
+            FIX_BASE="$PC_SHA"
             if [ "${PC_FIX_WIP:-no}" = "yes" ]; then
               # `tail`, which reads all of its input: a reader that stops early kills the writer
               # under `pipefail`.
@@ -2482,12 +2563,12 @@ jobs:
             [ "${#PC_TARGET}" -le 12 ] || { echo "::error::'${PC_TARGET}' is not a batch id"; exit 1; }
             BATCH_FILE=".predictable-code/.fix-all/${PC_TARGET}.json"
             [ -f "$BATCH_FILE" ] || {
-              echo "::error::no batch ${PC_TARGET} on predictable-code-database (.fix-all/${PC_TARGET}.json)"
+              echo "::error::no batch ${PC_TARGET} on ${PREDICTABLE_DATABASE_BRANCH} (.fix-all/${PC_TARGET}.json)"
               exit 1
             }
             BATCH_BRANCH="predictable/fix-all/${PC_TARGET}"
             KEEP_START=""
-            FIX_BASE="$GITHUB_SHA"
+            FIX_BASE="$PC_SHA"
             if [ "${PC_FIX_WIP:-no}" = "yes" ]; then
               # A CONTINUATION judges every defect against the batch's ORIGINAL code, stamped on its
               # first commit; the starting point is recorded there, then the work is put back.
@@ -2504,7 +2585,7 @@ jobs:
               git checkout -q -B "$BATCH_BRANCH"
               git commit -q --allow-empty -m "Predictable Code: fixing every defect" \
                 -m "Predictable-Fix-Batch: ${PC_TARGET}" \
-                -m "Predictable-Fix-Base: ${GITHUB_SHA}"
+                -m "Predictable-Fix-Base: ${PC_SHA}"
             fi
             echo "PC_FIX_BASE=${FIX_BASE}" >> "$GITHUB_ENV"
             # THE BUDGET, read after the continuation's starting checks, as for a single fix — and the
@@ -2558,13 +2639,25 @@ jobs:
             # step still pushes what was written. MEASURED: a run whose first round outlasted the
             # hour was cancelled by GitHub and everything the agent wrote was lost.
             PC_HARD_STOP=$(( PC_STARTED + PC_JOB_SECONDS - 480 ))
-            predictable implement \
-              --spec "${PC_TARGET}" \
-              --pinned \
-              --permission-mode bypassPermissions \
-              --max-seconds "$IMPLEMENT_SECONDS" \
-              ${PC_BUDGET_ARGS[@]+"${PC_BUDGET_ARGS[@]}"} \
-              --path "$PWD/.predictable-code" > "$AGENT_JSON" 2> "$RUN_JSON" &
+            # THE DELIVERY THIS RUN CONTINUES (v118, #4104), named on its stream before and after the
+            # driver, as a generation's: the Control Center reads it from the stream's tail.
+            PC_DELIVER_LINE=$(jq -cn --arg spec "$(printf '%s' "$PC_TARGET" | tr -cd 'A-Za-z0-9._-')" --arg file "$PRE_SPEC_FILE" \
+              --arg branch "$(spec_branch_for "$PRE_SPEC_FILE")" \
+              '{type: "system", subtype: "predictable_deliver", spec: $spec, file: $file, branch: $branch}')
+            pc_implement_spec() {
+              local status=0
+              printf '%s\n' "$PC_DELIVER_LINE"
+              predictable implement \
+                --spec "${PC_TARGET}" \
+                --pinned \
+                --permission-mode bypassPermissions \
+                --max-seconds "$IMPLEMENT_SECONDS" \
+                ${PC_BUDGET_ARGS[@]+"${PC_BUDGET_ARGS[@]}"} \
+                --path "$PWD/.predictable-code" || status=$?
+              printf '%s\n' "$PC_DELIVER_LINE"
+              return $status
+            }
+            pc_implement_spec > "$AGENT_JSON" 2> "$RUN_JSON" &
           # THE REPOSITORY AGENT (#2599): the request is the run's record, which the Control Center
           # wrote to the database before it dispatched this run, so nothing the event said travels on
           # this command line. `predictable agent run` gives the session the plugin and this run's
@@ -2610,16 +2703,14 @@ jobs:
               git fetch -q --no-tags origin "+refs/heads/${PC_STACK}:refs/remotes/origin/${PC_STACK}" || continue
               git diff --numstat HEAD "refs/remotes/origin/${PC_STACK}" > /dev/null || true
             done || true
-            # THE AGENT'S SESSION HOLDS NOTHING OF THIS JOB'S IT COULD ACT WITH (#2599 review). Its
-            # input is text from whoever opened the issue or wrote the comment, and it works with
-            # `bypassPermissions`, so the reply's checks are a boundary only if the session cannot go
-            # around them. The write token `actions/checkout` persisted is REMOVED, not moved aside —
-            # anything kept on this runner the session could read — the extraheader unset and each
-            # credentials file it includes emptied (the checkout's own cleanup still finds the file);
-            # the Propose step sets its own from its token to push what the reply names. And the
-            # session runs without the OIDC request token and URL and the runtime token, so it can
-            # neither mint a token the Control Center trusts nor report for itself: this step's stream
-            # and the Propose step's report are the only two that carry one.
+            # THE AGENT'S SESSION HOLDS ONE CREDENTIAL, THE ONE IT IS GIVEN (v97): the App's token for
+            # this repository, as `GH_TOKEN` and git's credential (at the spawn below). Nothing else of
+            # this job's: the write token `actions/checkout` persisted is REMOVED, not moved aside —
+            # the extraheader unset and each credentials file it includes emptied (the checkout's own
+            # cleanup still finds the file); the Propose step sets its own from its token to push what
+            # the reply names. And the session runs without the OIDC request token and URL and the
+            # runtime token, so it can neither mint a token the Control Center trusts nor report for
+            # itself: this step's stream and the Propose step's report are the only two that carry one.
             pc_headers=$(git config --local --get-regexp '^http\..*\.extraheader$' 2>/dev/null || true)
             while IFS=' ' read -r key _; do
               if [ -n "$key" ]; then git config --local --unset-all "$key" || true; fi
@@ -2656,10 +2747,37 @@ jobs:
               unset PC_ORG_TOKEN
               PC_ORG_ARGS=(--org-checkouts "$PC_ORG_DIR")
             fi
+            # THE SESSION'S GITHUB TOKEN (v97, `pc_gh_token` above): `gh` reads `GH_TOKEN`, and git
+            # reads the same token as its github.com credential through `GIT_CONFIG_*` — never written
+            # to a configuration file — so `gh`, `git fetch` and a partial clone's lazy reads all work
+            # in the session as they do for a person.
+            # MASKED before anything the session prints can reach this job's log (`$AGENT_JSON` is
+            # printed below): the token itself and the header git sends, since base64 is no mask.
+            # FAILS CLOSED: when the plane gives no token the session gets none — never this job's
+            # own, which this shell alone holds — and `gh` and `git` there answer as unauthenticated.
+            PC_SESSION_GH_TOKEN=""
+            PC_SESSION_GH_HEADER=""
+            if pc_gh_token; then
+              PC_SESSION_GH_TOKEN=$PC_GH_TOKEN
+              PC_SESSION_GH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$PC_SESSION_GH_TOKEN" | base64 | tr -d '\n')"
+              echo "::add-mask::${PC_SESSION_GH_TOKEN}"
+              echo "::add-mask::${PC_SESSION_GH_HEADER#AUTHORIZATION: basic }"
+            else
+              echo "::warning::Predictable Code gave this session no GitHub token, so its gh and git run without one"
+            fi
             (
               unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN \
-                PC_AGENT_PUSH_TOKEN GH_TOKEN PC_ORG_TOKEN PC_PUSH_TOKEN PC_PUSH_HEADER
-              predictable agent run "${PC_ORG_ARGS[@]}" \
+                PC_AGENT_PUSH_TOKEN GH_TOKEN GITHUB_TOKEN PC_ORG_TOKEN PC_PUSH_TOKEN PC_PUSH_HEADER \
+                PC_GH_TOKEN PC_GH_OIDC
+              if [ -n "$PC_SESSION_GH_TOKEN" ]; then
+                export GH_TOKEN="$PC_SESSION_GH_TOKEN" GH_REPO="${GITHUB_REPOSITORY}" GH_PROMPT_DISABLED=1 \
+                  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                  GIT_CONFIG_VALUE_0="$PC_SESSION_GH_HEADER"
+              fi
+              unset PC_SESSION_GH_TOKEN PC_SESSION_GH_HEADER
+              # `${A[@]+"${A[@]}"}`, never `"${A[@]}"`: an EMPTY array is unbound under `set -u` in
+              # the bash 3.2 a macOS runner ships, and every repository session on one died here (v104).
+              predictable agent run ${PC_ORG_ARGS[@]+"${PC_ORG_ARGS[@]}"} \
                 --request "$AGENT_REQUEST" \
                 --pinned \
                 --permission-mode bypassPermissions \
@@ -2681,7 +2799,7 @@ jobs:
             export PREDICTABLE_REPORTED_RUN=1
             AUTOFIX_FILE=".predictable-code/.autofix/${PC_TARGET}.json"
             [ -f "$AUTOFIX_FILE" ] || {
-              echo "::error::no autofix batch ${PC_TARGET} on predictable-code-database (.autofix/${PC_TARGET}.json)"
+              echo "::error::no autofix batch ${PC_TARGET} on ${PREDICTABLE_DATABASE_BRANCH} (.autofix/${PC_TARGET}.json)"
               exit 1
             }
             predictable autofix --keys-file "$AUTOFIX_FILE" \
@@ -2703,12 +2821,72 @@ jobs:
           # description did not say writes nothing and reports its draft (a `spec-draft` progress
           # event, pushed like every other) for the person to confirm in the Control Center. The
           # CONFIRMED pass carries the name they approved, and writes.
-          elif [ "${PC_COMMAND}" = "spec-generate" ] && [ -z "${PC_TEXT}" ]; then
-            predictable specs new --context "${PC_PROMPT}" --confirm-assumptions \
-              --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
+          #
+          # THE CONFIRMED PASS DELIVERS THE CAPABILITY IN THIS ONE RUN (v118, #4104): the spec is
+          # written, then `predictable implement` — the driver that re-checks after every turn and
+          # steers the SAME agent session until `spec-check` says met — implements it on this same
+          # checkout, and the Propose step opens ONE pull request carrying the spec, the code and the
+          # tests. There is no second run the plane chains after it (the v98 split, #3018, is gone).
+          # A person who chose spec only is `target` `backlog`: the spec is written with its backlog
+          # mark (`--backlog`) and nothing is implemented. The first pass (no name yet) still writes
+          # nothing and returns its draft for the person to confirm.
           elif [ "${PC_COMMAND}" = "spec-generate" ]; then
-            predictable specs new "${PC_TEXT}" --context "${PC_PROMPT}" \
-              --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
+            if [ -z "${PC_TEXT}" ]; then
+              predictable specs new --context "${PC_PROMPT}" --confirm-assumptions --no-implement \
+                --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
+            elif [ "${PC_TARGET:-}" = "backlog" ]; then
+              predictable specs new "${PC_TEXT}" --context "${PC_PROMPT}" --backlog \
+                --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
+            else
+              export PREDICTABLE_REPORTED_RUN=1
+              PC_JOB_SECONDS=3600
+              PC_NOW=$(date +%s)
+              PC_STARTED="${PC_JOB_STARTED:-$PC_NOW}"
+              PC_HARD_STOP=$(( PC_STARTED + PC_JOB_SECONDS - 480 ))
+              # ONE SPAWN, like `pc_discover`: the spec is written (its JSON to `$RESULT_JSON`, which
+              # the authoring block below reads exactly as before), then the implementation's stream
+              # goes to `$AGENT_JSON`, pushed live, beginning with the `predictable_deliver` line
+              # that names the spec and its branch — what the Control Center continues on if this
+              # run ends before the spec is met.
+              pc_deliver() {
+                predictable specs new "${PC_TEXT}" --context "${PC_PROMPT}" --no-implement \
+                  --path "$PWD/.predictable-code" --json > "$RESULT_JSON" || return $?
+                local id file wrote secs abs
+                id=$(jq -r '.specId // .id // empty' "$RESULT_JSON" 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)
+                abs=$(jq -r '.filePath // empty' "$RESULT_JSON" 2>/dev/null || true)
+                file=$(spec_in_checkout "$abs" 2>/dev/null || true)
+                wrote=$(jq -r '.requirementsWritten // empty' "$RESULT_JSON" 2>/dev/null | tr -cd '0-9' || true)
+                # A SPEC IS NEVER PROPOSED ALONE (v119): one whose every proposed requirement failed
+                # the check is delivered too — the implementation states the requirements its
+                # description implies (`specs requirements add`, held to the same check), or asks
+                # the person, before it builds. Only a run that resolved no spec stops here, and
+                # the Propose step then proposes nothing.
+                [ -n "$id" ] && [ -n "$file" ] || return 0
+                [ "${wrote:-1}" != "0" ] || echo "::notice::no requirement survived the check; the implementation states them from the description" >&2
+                local line
+                line=$(jq -cn --arg spec "$id" --arg file "$file" --arg branch "$(spec_branch_for "$file")" \
+                  '{type: "system", subtype: "predictable_deliver", spec: $spec, file: $file, branch: $branch}')
+                printf '%s\n' "$line"
+                local status=0
+                secs=$(( PC_STARTED + PC_JOB_SECONDS - 900 - $(date +%s) ))
+                [ "$secs" -gt 300 ] || secs=300
+                predictable implement \
+                  --spec "$id" \
+                  --pinned \
+                  --permission-mode bypassPermissions \
+                  --max-seconds "$secs" \
+                  ${PC_BUDGET_ARGS[@]+"${PC_BUDGET_ARGS[@]}"} \
+                  --path "$PWD/.predictable-code" || status=$?
+                # Named again at the tail, which is the part of a run's stream the plane keeps.
+                printf '%s\n' "$line"
+                # THE SPEC IS WRITTEN, so this run is not refused as an authoring verb that wrote
+                # nothing: a driver that ended without its verdict is the Propose step's `failed`,
+                # which pushes what was written and opens no pull request.
+                [ "$status" -eq 0 ] || echo "::warning::predictable implement exited ${status}" >&2
+                return 0
+              }
+              pc_deliver > "$AGENT_JSON" 2> "$RUN_JSON" &
+            fi
           elif [ "${PC_COMMAND}" = "spec-describe" ]; then
             predictable specs describe "${PC_TARGET}" --text "${PC_TEXT}" \
               --path "$PWD/.predictable-code" --json > "$RESULT_JSON" 2> "$RUN_JSON" &
@@ -2781,7 +2959,7 @@ jobs:
             pc_discover() {
               # THIS branch's entry, as the republish below names it: the IL of another branch is
               # not the code this run checked out.
-              if [ ! -d ".predictable-code/${GITHUB_REF_NAME}/.predictable-code/verification/Code/.il" ]; then
+              if [ ! -d ".predictable-code/${PC_BRANCH}/.predictable-code/verification/Code/.il" ]; then
                 PREDICTABLE_REPORTED_RUN=1 PREDICTABLE_SYNC_FULL=1 \
                   predictable sync --path "$PWD/.predictable-code" --json >/dev/null
               fi
@@ -2872,12 +3050,22 @@ jobs:
               # A PULL REQUEST OF OURS (its head under `predictable/`: a fix, a spec, a workflow
               # update) is reviewed only so the check a ruleset requires reports on it. A fix stacked
               # on it would be a second fix on our own, which nobody asked for.
-              case "${GITHUB_REF_NAME:-}" in
+              case "${PC_BRANCH:-}" in
                 predictable/*)
                   printf 'none\na pull request of ours is not given a second fix\n' > "$REVIEW_FIX"
                   return "$REVIEW_STATUS"
                 ;;
               esac
+              # A REQUIREMENT LEFT WITHOUT A PASSING TEST is a defect the change introduces (#3019), but
+              # no code fix answers it: its rows (`category` `requirement-test`) are left to the
+              # requirement-tests session the Control Center starts on this branch, and the stacked
+              # fix takes only the code's defects. A review that owes only tests stacks no fix.
+              REVIEW_CODE_DEFECTS=$(jq -r '[.introduced[] | select(.category != "requirement-test")] | length' \
+                "$REVIEW_FILE" 2>/dev/null | tr -cd '0-9')
+              if [ "${REVIEW_CODE_DEFECTS:-0}" -eq 0 ]; then
+                printf 'none\nthis change owes tests for requirements, not a code fix: a session writes and links them on the branch\n' > "$REVIEW_FIX"
+                return "$REVIEW_STATUS"
+              fi
               if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
                 printf 'not-attempted\nthis repository has no model key (ANTHROPIC_API_KEY), so no fix was attempted\n' > "$REVIEW_FIX"
                 return "$REVIEW_STATUS"
@@ -2893,10 +3081,11 @@ jobs:
               # names the defects and the rules every fix keeps.
               REVIEW_BATCH="${RUNNER_TEMP}/pc-review-fix-batch.json"
               jq --arg pr "${PC_TARGET}" '
-                {findings: [.introduced[] | {fqn, vc, category}],
-                 prompt: ("Pull request #" + $pr + " introduces " + (.introduced | length | tostring)
+                [.introduced[] | select(.category != "requirement-test")] as $code
+                | {findings: [$code[] | {fqn, vc, category}],
+                 prompt: ("Pull request #" + $pr + " introduces " + ($code | length | tostring)
                    + " defect(s) that Predictable Code reports. Fix each one in the source, the way a careful programmer would. Do NOT delete or disable code, and do NOT weaken an existing check: either would make a defect disappear without fixing anything. A fix must leave each defect gone and add no finding.\n\n"
-                   + ([.introduced[] | "- " + .file + ":" + (.line | tostring) + " in " + .fqn + " (" + .label + "): " + .message] | join("\n")))}' \
+                   + ([$code[] | "- " + .file + ":" + (.line | tostring) + " in " + .fqn + " (" + .label + "): " + .message] | join("\n")))}' \
                 "$REVIEW_FILE" > "$REVIEW_BATCH"
               FIX_DEADLINE=$(( PC_STARTED + PC_JOB_SECONDS - 900 - $(date +%s) ))
               [ "$FIX_DEADLINE" -gt 300 ] || FIX_DEADLINE=300
@@ -2971,7 +3160,7 @@ jobs:
             # driver exits: a job GitHub cancels never reaches the dump below, and a cancelled run
             # whose log says nothing about its rounds cannot be told apart from one that never
             # started. Only the driver's own start, baseline and round events — never the agent's.
-            if [ "${PC_COMMAND}" = "spec-implement" ] && [ -f "$AGENT_JSON" ]; then
+            if { [ "${PC_COMMAND}" = "spec-implement" ] || [ "${PC_COMMAND}" = "spec-generate" ]; } && [ -f "$AGENT_JSON" ]; then
               IMPL_LINES=$(wc -l < "$AGENT_JSON" | tr -d ' ')
               if [ "$IMPL_LINES" -gt "$IMPL_LOGGED" ]; then
                 sed -n "$((IMPL_LOGGED + 1)),${IMPL_LINES}p" "$AGENT_JSON" \
@@ -3080,9 +3269,9 @@ jobs:
                 echo "::warning::${PC_COMMAND} was stopped at its time bound; what it verified is kept and the fix continues in a new run"
                 echo "The fix was stopped at its time bound; what it verified is kept, and it continues in a new run." >> "$GITHUB_STEP_SUMMARY"
                 ;;
-              spec-implement)
-                echo "::warning::${PC_COMMAND} was stopped at its time bound; what the agent wrote is proposed as a draft, unchecked"
-                echo "The implementation was stopped at its time bound; what the agent wrote is proposed as a draft, unchecked." >> "$GITHUB_STEP_SUMMARY"
+              spec-implement|spec-generate)
+                echo "::warning::${PC_COMMAND} was stopped at its time bound; what the agent wrote is pushed to the spec's branch, unchecked, and the delivery continues in a new run"
+                echo "The implementation was stopped at its time bound; what the agent wrote is pushed to the spec's branch, unchecked, and the delivery continues in a new run." >> "$GITHUB_STEP_SUMMARY"
                 ;;
               *)
                 echo "::warning::${PC_COMMAND} was stopped at its time bound; the descriptions it wrote are proposed from its checkpoint, and the rest are left for another run"
@@ -3346,19 +3535,19 @@ jobs:
               echo "::error::predictable specs compile did not rebuild the datasets (exit ${RUN_STATUS}); nothing is republished, and the output above says why"
               exit 1
             fi
-            RESULT=$(jq -r '.verdict // empty' ".predictable-code/${GITHUB_REF_NAME}/.analysis.json" 2>/dev/null \
+            RESULT=$(jq -r '.verdict // empty' ".predictable-code/${PC_BRANCH}/.analysis.json" 2>/dev/null \
               | tr -d '\r\n' || true)
             if [ -z "$RESULT" ]; then
               echo "::error::the analysis being republished records no verdict, so there is none to carry; nothing is republished"
               exit 1
             fi
-            rm -f ".predictable-code/${GITHUB_REF_NAME}/.predictable-code/specs/.data/sync-delta.json"
+            rm -f ".predictable-code/${PC_BRANCH}/.predictable-code/specs/.data/sync-delta.json"
             predictable publish || {
-              echo "::error::the rebuilt datasets of ${GITHUB_REF_NAME} could not be published; the line above says why"
+              echo "::error::the rebuilt datasets of ${PC_BRANCH} could not be published; the line above says why"
               exit 1
             }
             echo "result=${RESULT}" >> "$GITHUB_OUTPUT"
-            echo "::notice::republished over the analysis of ${GITHUB_REF_NAME}, whose verdict was ${RESULT}"
+            echo "::notice::republished over the analysis of ${PC_BRANCH}, whose verdict was ${RESULT}"
             exit 0
           fi
           # THE REPOSITORY AGENT (#2599) REPORTS ITS RESULT LINE, kept for the Propose step, which pushes
@@ -3557,7 +3746,7 @@ jobs:
                 WRITTEN=$(jq -r '.requirementsWritten // empty' "$RESULT_JSON" 2>/dev/null | tr -cd '0-9' || true)
                 echo "spec_written=${WRITTEN}" >> "$GITHUB_OUTPUT"
                 if [ "${WRITTEN}" = "0" ]; then
-                  echo "::warning::no requirements could be derived from the description: none of what the model proposed passed the requirement check"
+                  echo "::warning::no requirements could be derived from the description: none of what the model proposed passed the requirement check, so the delivery states them before it builds"
                 fi
               fi
               # WHAT A DESCRIPTION EDIT DID TO THE REQUIREMENTS (#2563), when the spec's requirements
@@ -3729,17 +3918,41 @@ jobs:
           set -euo pipefail
           echo "the analysis stopped at its time bound; what it built is kept below"
 
+      # OUR FINDINGS IN GITHUB'S SECURITY TAB (v111, #3711): a sync that completed uploads the SARIF it
+      # wrote (`Persistence.sarifExportPath`, the GitHub subset of `PredictableSarif/GitHub.lean`) to
+      # code scanning under its own category. Never a reason for the run to fail: a repository whose
+      # plan has no code scanning refuses the upload, and the analysis stands without it.
+      - name: Find the findings for code scanning
+        id: sarif
+        if: always() && inputs.command == 'sync' && steps.analyse.outcome == 'success'
+        run: |
+          set -euo pipefail
+          f=""
+          # Read whole, never through `head`: a reader that stops early fails the step (SIGPIPE).
+          for found in $(find .predictable-code -path '*/verification/findings.sarif' -type f 2>/dev/null || true); do
+            f="$found"
+            break
+          done
+          echo "sarif=$f" >> "$GITHUB_OUTPUT"
+      - name: Upload the findings to code scanning
+        if: always() && steps.sarif.outputs.sarif != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.sarif.outputs.sarif }}
+          category: predictable-code
+
       # Kept whatever the run's outcome: a store holds only entries keyed by what they were made
       # from, so what a failed run wrote is as right as what a green one did.
       - name: Keep what this analysis can reuse
-        if: always()
+        if: always() && inputs.command != 'spec-fill-descriptions'
         uses: actions/cache/save@v5
         with:
           path: |
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.ts-frontend-cache
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.property-check/run-cache
-            .predictable-code/${{ github.ref_name }}/.predictable-code/verification/.analysis-cache
-          key: predictable-reuse-${{ github.ref_name }}-${{ github.run_id }}
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.ts-frontend-cache
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.property-check/run-cache
+            .predictable-code/${{ env.PC_BRANCH }}/.predictable-code/verification/.analysis-cache
+          key: predictable-reuse-${{ env.PC_BRANCH }}-${{ github.run_id }}
 
       # NAMED BY WHAT THEY HOLD, and saved only when that is not what was restored: a run that built
       # nothing new writes nothing, and the time left after the hard stop is not spent uploading.
@@ -3753,9 +3966,9 @@ jobs:
       # kept here that is several gigabytes of this repository's cache budget for nothing.
       - name: Name the Lean workspaces
         id: leankey
-        if: always()
+        if: always() && inputs.command != 'spec-fill-descriptions'
         env:
-          REF: ${{ github.ref_name }}
+          REF: ${{ env.PC_BRANCH }}
           PREDICTABLE_LEAN_WORKSPACES: ${{ env.PREDICTABLE_LEAN_WORKSPACES }}
           PKGS: ${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain', '!.predictable-code/**', '!**/node_modules/**') }}
         run: |
@@ -3871,6 +4084,9 @@ jobs:
           # Through the environment for the reason the run step says: this input
           # arrives from an API call and must never be spliced into shell.
           PC_TARGET: ${{ inputs.target }}
+          # The issue a delivery closes (v118, #4104): a generation dispatched for an issue is `target`
+          # `issue-<n>`, its continuation carries `closes:<n>` as its prompt.
+          PC_PROMPT: ${{ inputs.prompt }}
           # What the Run step resolved for an authoring verb (#2019): the ONE file to stage,
           # already checked to be inside the checkout, and what to call the change.
           # The requirement sentence, for the commit body — through the environment, as in Run.
@@ -4007,6 +4223,10 @@ jobs:
               # WHICH DEFECTS ITS CHANGE CLOSES (#2664): the keys `fix-check` verified gone in the
               # session before this proposal, which the Control Center records as closed defects.
               FIXES=$(jq -c "[.proposals[$i].fixes // [] | .[] | strings]" "$AGENT_FILE")
+              # THE PROOF IT WAS PROPOSED ON and the hunt candidate it is for (v114, #3822, #3824):
+              # held by the driver, which ran the test red-green-red before it let the proposal open.
+              PC_PROVES=$(jq -c ".proposals[$i].proves // null" "$AGENT_FILE")
+              PC_HUNT_CANDIDATE=$(jq -c ".proposals[$i].huntCandidate // null" "$AGENT_FILE")
               : > "${RUNNER_TEMP}/pc-agent-one.ndjson"
               jq -c --arg branch "$BRANCH" --arg repo "$PC_REPO" \
                 'select(.branch == $branch and (.repo // "") == $repo)' "$PC_OPENED_NOW" \
@@ -4051,7 +4271,9 @@ jobs:
                   fi
                 fi
               fi
-              jq -c --argjson fixes "$FIXES" '. + {fixes: $fixes}' "${RUNNER_TEMP}/pc-agent-one.ndjson" \
+              jq -c --argjson fixes "$FIXES" --argjson proves "$PC_PROVES" --argjson candidate "$PC_HUNT_CANDIDATE" \
+                '. + {fixes: $fixes} + (if $proves == null then {} else {proves: $proves} end) + (if $candidate == null then {} else {huntCandidate: $candidate} end)' \
+                "${RUNNER_TEMP}/pc-agent-one.ndjson" \
                 >> "${RUNNER_TEMP}/pc-agent-opened.ndjson"
             done
             # A pull request opened mid-session whose proposal the driver's report does not carry (a
@@ -4065,22 +4287,43 @@ jobs:
             done < "$PC_OPENED_NOW"
             PUSHES=$(jq -r '.pushes | length' "$AGENT_FILE" | tr -cd '0-9')
             # A PUSH ONLY FOR A PULL REQUEST OF THIS REPOSITORY, onto its own head — opened, a comment
-            # mentioning the agent, or the agent's own one left conflicting (#2685) — never the
+            # mentioning the agent, the agent's own one left conflicting (#2685), or one whose review
+            # owes tests (#3019), or one of the agent's own whose check failed (v107, #3535) — never the
             # default branch (#2599 review). The event's kind is read from the run's id, which the
             # Control Center dispatched as `target`, and the default branch from the dispatch: neither
             # from anything the agent's session could have written.
             PC_MAY_PUSH=no
             case "${PC_TARGET}" in
-              [0-9]*-pull-request-opened-*|[0-9]*-pull-request-comment-*|[0-9]*-pull-request-conflict-*)
-                [ -n "${PC_DEFAULT_BRANCH}" ] && [ "${GITHUB_REF_NAME}" != "${PC_DEFAULT_BRANCH}" ] && PC_MAY_PUSH=yes
+              [0-9]*-pull-request-opened-*|[0-9]*-pull-request-comment-*|[0-9]*-pull-request-conflict-*|[0-9]*-pull-request-tests-*)
+                [ -n "${PC_DEFAULT_BRANCH}" ] && [ "${PC_BRANCH}" != "${PC_DEFAULT_BRANCH}" ] && PC_MAY_PUSH=yes
+                ;;
+              [0-9]*-ci-failed-[0-9]*-*)
+                # Only onto one of the agent's own pull requests (v107, #3535), never a person's.
+                case "${PC_BRANCH}" in predictable/agent/*) PC_MAY_PUSH=yes ;; esac
                 ;;
             esac
+            # CAPABILITY WORK (v117, #3909) — an `issue-spec` run, or one the Control Center marked
+            # `capability` in the run's record — opens a pull request only verified, so its work in
+            # progress is pushed to its OWN `predictable/agent/<run>/wip` branch, never a pull
+            # request's, a person's or the default branch, and the run is continued there. Read from
+            # the run's record and its id, never from anything the session wrote.
+            PC_WIP_BRANCH=""
+            PC_RUN_RECORD="$PWD/.predictable-code/.agent/runs/${PC_TARGET}.json"
+            if case "${PC_TARGET}" in [0-9]*-issue-spec-*) true ;; *) false ;; esac \
+                || jq -e '.capability == true' "$PC_RUN_RECORD" >/dev/null 2>&1; then
+              case "${PC_BRANCH}" in
+                predictable/agent/*/wip) PC_WIP_BRANCH="${PC_BRANCH}"; PC_MAY_PUSH=yes ;;
+                *) PC_WIP_BRANCH="predictable/agent/${PC_TARGET}/wip"
+                   [ "$(jq -r '.pushes[0].branch // ""' "$AGENT_FILE")" = "$PC_WIP_BRANCH" ] && PC_MAY_PUSH=yes ;;
+              esac
+            fi
             if [ "${PUSHES:-0}" -gt 0 ] && [ "$PC_MAY_PUSH" != yes ]; then
-              echo "a push to ${GITHUB_REF_NAME}: a run pushes only to the pull request it was opened for" >> "${RUNNER_TEMP}/pc-agent-notes.txt"
+              echo "a push to ${PC_BRANCH}: a run pushes only to the pull request it was opened for" >> "${RUNNER_TEMP}/pc-agent-notes.txt"
             elif [ "${PUSHES:-0}" -gt 0 ]; then
               # The ONE branch a run may push to is the one it ran on (the driver holds the reply to it),
-              # read as the LOCAL branch of that name: the agent may have left HEAD on a proposal.
-              BRANCH="${GITHUB_REF_NAME}"
+              # read as the LOCAL branch of that name: the agent may have left HEAD on a proposal —
+              # or capability work's own work-in-progress branch.
+              BRANCH="${PC_WIP_BRANCH:-${PC_BRANCH}}"
               BEFORE=$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)
               AFTER=$(git rev-parse --verify --quiet "refs/heads/${BRANCH}" || true)
               if [ -z "$AFTER" ] || [ "$BEFORE" = "$AFTER" ]; then
@@ -4106,7 +4349,7 @@ jobs:
               '($agent[0]) as $a |
                ([$a.refused[]?] + ($notes | split("\n") | map(select(. != "")))) as $left |
                {run: $run, result: {
-                 outcome: (if $a.outcome == "acted" and ($a.comments | length) == 0 and ($a.labels | length) == 0 and (($a.issues // []) | length) == 0 and (($a.engineReports // []) | length) == 0 and ($opened | length) == 0 and ($pushed | length) == 0 and ($a.avatarSvg == null) and (($a.crew // []) | length) == 0 then "nothing" else $a.outcome end),
+                 outcome: (if $a.outcome == "acted" and ($a.comments | length) == 0 and ($a.labels | length) == 0 and (($a.issues // []) | length) == 0 and (($a.engineReports // []) | length) == 0 and ($opened | length) == 0 and ($pushed | length) == 0 and ($a.avatarSvg == null) and (($a.crew // []) | length) == 0 and (($a.merges // []) | length) == 0 and (($a.closes // []) | length) == 0 and (($a.approves // []) | length) == 0 then "nothing" else $a.outcome end),
                  title: ($a.title // null),
                  summary: ($a.summary // ""),
                  reason: (if ($left | length) > 0 then ((if $a.reason then $a.reason + "; " else "" end) + "left out: " + ($left | join("; "))) else $a.reason end),
@@ -4116,6 +4359,21 @@ jobs:
                  # suggested for the repository, each held by the driver and again by the plane.
                  avatarSvg: ($a.avatarSvg // null),
                  crew: ($a.crew // []),
+                 # THE MERGES OF A MAINTENANCE SESSION (v99; #3689): the approved pull requests the
+                 # plane could not merge that `predictable agent merge` merged, already on GitHub.
+                 merges: ($a.merges // []),
+                 # THE CLOSES (v107, #3535): issues and pull requests of its own it closed on
+                 # evidence, held by the driver; the plane checks the evidence, comments and closes.
+                 closes: ($a.closes // []),
+                 # THE APPROVALS OF ITS HOTFIXES (v110, #3689): its own pull requests that asked a
+                 # person and that this session approved, held by the driver; the plane lifts the hold.
+                 approves: ($a.approves // []),
+                 # THE HUNT (v114, #3822): what a hunt session read with and the outcome of every
+                 # candidate, held by the driver; the plane says each on the session.
+                 hunt: ($a.hunt // null),
+                 # THE STANDING OF A CAPABILITY (v116): the spec-check of the driver at the commit
+                 # it proposed or pushed; the plane marks the pull request ready only on `met`.
+                 capability: ($a.capability // null),
                  timedOut: ($a.timedOut // false),
                  pullRequests: $opened, pushes: $pushed}}' \
               > "${RUNNER_TEMP}/pc-agent-report.json"
@@ -4150,7 +4408,7 @@ jobs:
           #
           # A fix the driver verified is on `predictable/review-fix/<number>`, cut from the pull
           # request's head; it is pushed and proposed through the ONE opener with the pull request's
-          # HEAD branch as its base (`open_pull_request` sends `${GITHUB_REF_NAME}`, the branch this
+          # HEAD branch as its base (`open_pull_request` sends `${PC_BRANCH}`, the branch this
           # ran on), so merging it adds the fix to the pull request. HELD from merging on its own: it
           # changes somebody else's branch, which a person decides.
           #
@@ -4181,7 +4439,7 @@ jobs:
                   "${RUNNER_TEMP}/predictable-agent.ndjson" 2>/dev/null \
                   | jq -s 'last | (.verified // []) | length' 2>/dev/null | tr -cd '0-9' || true)
                 {
-                  echo "Fixes the defects pull request #${PC_TARGET} introduces, on top of its branch \`${GITHUB_REF_NAME}\`: merging this adds the fix to that pull request."
+                  echo "Fixes the defects pull request #${PC_TARGET} introduces, on top of its branch \`${PC_BRANCH}\`: merging this adds the fix to that pull request."
                   echo
                   echo "Verified by Predictable Code: each defect is gone and none was added."
                   echo
@@ -4278,12 +4536,32 @@ jobs:
           # the pull request it opened the first time is the one that updates.
           #
           # READY, NOT DRAFT, for symmetry with the fix pull request below.
+          #
+          # A GENERATION THAT DELIVERED (v118, #4104) — its confirmed pass wrote the spec AND ran the
+          # implementation (`predictable_deliver` opens its stream) — is proposed by the IMPLEMENTED
+          # SPEC path below: the spec, the code and the tests in ONE pull request, decided by the
+          # driver's own last check. A generation that wrote no requirement, a backlog spec and a
+          # first pass still take this path (`PC_PROPOSE_AS` stays the command).
           # ──────────────────────────────────────────────────────────────────────────
-          case "${PC_COMMAND}" in
+          PC_PROPOSE_AS="${PC_COMMAND}"
+          if [ "${PC_COMMAND}" = "spec-generate" ] && [ -s "${RUNNER_TEMP}/predictable-agent.ndjson" ] \
+            && jq -eR 'fromjson? | objects | select(.subtype == "predictable_deliver")' "${RUNNER_TEMP}/predictable-agent.ndjson" >/dev/null 2>&1; then
+            PC_PROPOSE_AS=spec-implement
+          fi
+          case "${PC_PROPOSE_AS:-${PC_COMMAND}}" in
             spec-new|spec-describe|requirement-add|requirement-update|requirement-remove|spec-generate)
               if [ "${SPEC_DRAFTED:-}" = "yes" ]; then
                 echo "::notice::a draft to confirm; nothing to propose"
                 exit 0
+              fi
+              # A GENERATED SPEC IS NEVER PROPOSED ALONE (v119): a confirmed generation delivers
+              # the capability (the implemented-spec path); reaching here means its delivery never
+              # started, and a spec-only pull request is not what the person asked for. Only a
+              # person who chose spec only (`backlog`) gets one.
+              if [ "${PC_COMMAND}" = "spec-generate" ] && [ "${PC_TARGET:-}" != "backlog" ]; then
+                echo "::error::the spec was written but its delivery did not start, so nothing is proposed: a generated spec is delivered with its implementation or not at all"
+                echo "The spec was written but its delivery did not start, so nothing was proposed: a generated spec is delivered with its implementation, never alone." >> "$GITHUB_STEP_SUMMARY"
+                exit 1
               fi
               # Decided by the Run step (`spec_branch_for`), which is also where a later edit
               # checked this branch out. `-B`, not `-b`: on that later edit the checkout IS the
@@ -4333,7 +4611,7 @@ jobs:
                 *) CHANGE="requirement added: ${PC_TEXT}" ;;
               esac
               git commit -m "spec(${SPEC_ID:-spec}): ${VERB} ${SPEC_NAME:-${SPEC_FILE}}" \
-                -m "Authored in the Predictable Control Center (${CHANGE}); produced by ${TAG} on ${GITHUB_SHA}." \
+                -m "Authored in the Predictable Control Center (${CHANGE}); produced by ${TAG} on ${PC_SHA}." \
                 -- "$SPEC_FILE"
               if [ "${SPEC_CONTINUED:-no}" = "yes" ]; then
                 push_or_explain
@@ -4440,10 +4718,12 @@ jobs:
           #
           # THE GATE DECIDES ITS STATE, never the agent's word: the driver's own last `spec-check`
           # (`predictable_implement`). Met → READY, and auto-merge applies as for any of ours. Not met
-          # → a DRAFT that lists what is still unverified (#2339's decision 5): the work is kept and
-          # shown, never a silent nothing, and a draft cannot be merged by anyone's automation.
+          # → NO PULL REQUEST (v118, #4104: a feature is proposed verified, or not at all): what the
+          # agent wrote is pushed to the spec's branch, kept and shown on the run, and the Control
+          # Center continues the delivery on that branch in a new run (`predictable_deliver` names
+          # it). A pull request already open on the branch (an older flow's) is kept, as a draft.
           # ──────────────────────────────────────────────────────────────────────────
-          case "${PC_COMMAND}" in
+          case "${PC_PROPOSE_AS:-${PC_COMMAND}}" in
             spec-implement)
               BRANCH="${SPEC_BRANCH}"
               [ -n "$BRANCH" ] && [ -n "$SPEC_FILE" ] || {
@@ -4460,11 +4740,15 @@ jobs:
               esac
               git checkout -B "$BRANCH"
               stage_agent_work
+              # A GENERATION THAT DELIVERED carries the spec it wrote, in the same commit (#4104).
+              if [ "${PC_COMMAND}" = "spec-generate" ]; then
+                git add -- "$SPEC_FILE"
+              fi
               CHANGED=no
               if ! git diff --cached --quiet; then
                 CHANGED=yes
                 git commit -q -m "feat(${SPEC_ID:-spec}): implement ${SPEC_FILE}" \
-                  -m "Implemented by an agent in this repository's own Actions until the analysis verified the spec (${OUTCOME}); produced by ${TAG} on ${GITHUB_SHA}." \
+                  -m "Implemented by an agent in this repository's own Actions until the analysis verified the spec (${OUTCOME}); produced by ${TAG} on ${PC_SHA}." \
                   -m "Predictable-Implement-Spec: ${SPEC_ID:-}"
               fi
               # WHAT THE GATE SAID, as the reader sees it. The requirement sentences are the spec's
@@ -4484,7 +4768,14 @@ jobs:
                 "",
                 (if has("testsChanged") | not then empty elif (.testsChanged | length) > 0 then "Tests added or changed: " + ((.testsChanged[:50]) | map(inert) | join(", ")) else "**No test was added or changed by this run.** None of the project tests exercises what it wrote." end)' \
                 > "${RUNNER_TEMP}/pc-implement-gate.md" 2>/dev/null <<< "$IMPL" || : > "${RUNNER_TEMP}/pc-implement-gate.md"
+              PC_CLOSES=""
+              case "${PC_TARGET:-}" in issue-[0-9]*) PC_CLOSES=$(printf '%s' "${PC_TARGET#issue-}" | tr -cd '0-9') ;; esac
+              case "${PC_PROMPT:-}" in closes:[0-9]*) PC_CLOSES=$(printf '%s' "${PC_PROMPT#closes:}" | tr -cd '0-9') ;; esac
               {
+                if [ -n "$PC_CLOSES" ]; then
+                  echo "Closes #${PC_CLOSES}"
+                  echo
+                fi
                 echo "**Implementing spec \`${SPEC_ID:-?}\`** · \`${SPEC_FILE}\`"
                 echo
                 if [ "$OUTCOME" = "met" ]; then
@@ -4546,7 +4837,8 @@ jobs:
               elif [ "$OUTCOME" = "met" ]; then
                 open_pull_request "$BRANCH" "$TITLE" "${RUNNER_TEMP}/pc-implement-body.md"
               else
-                open_pull_request "$BRANCH" "$TITLE" "${RUNNER_TEMP}/pc-implement-body.md" draft
+                echo "::notice::the spec is not met yet, so no pull request opens: the work is on ${BRANCH} and the delivery continues in a new run"
+                echo "Not met yet: what the agent wrote is on \`${BRANCH}\`, and the delivery continues in a new run. A pull request opens only once the spec is met." >> "$GITHUB_STEP_SUMMARY"
               fi
               [ "$OUTCOME" = "failed" ] && exit 1
               exit 0
@@ -4590,7 +4882,7 @@ jobs:
                   LOOP_ID="${PC_TARGET:-}"
                   # Only an id's own characters reach a commit message; anything else is no id.
                   if printf '%s' "$LOOP_ID" | grep -c '[^0-9a-f-]' >/dev/null; then LOOP_ID=""; fi
-                  RUN_MADE="written by a model with this repository's key; produced by ${TAG} on ${GITHUB_SHA}."
+                  RUN_MADE="written by a model with this repository's key; produced by ${TAG} on ${PC_SHA}."
                   if [ -n "$LOOP_ID" ]; then
                     git commit -m "$RUN_TITLE" -m "$RUN_MADE" -m "Predictable-Describe-Loop: ${LOOP_ID}" -- "$@"
                   else
@@ -4613,16 +4905,16 @@ jobs:
               fi
               # WHAT THE WHOLE LOOP WROTE, read from the branch itself rather than from this run's
               # report: the pull request carries every run's commits, and its body says so.
-              git fetch -q origin "${GITHUB_REF_NAME}" 2>/dev/null || true
+              git fetch -q origin "${PC_BRANCH}" 2>/dev/null || true
               CHANGED="${RUNNER_TEMP}/pc-fill-changed.txt"
-              git diff --name-only "origin/${GITHUB_REF_NAME}...HEAD" > "$CHANGED" 2>/dev/null || : > "$CHANGED"
+              git diff --name-only "origin/${PC_BRANCH}...HEAD" > "$CHANGED" 2>/dev/null || : > "$CHANGED"
               if [ ! -s "$CHANGED" ]; then
                 echo "::notice::${PC_COMMAND} wrote nothing; nothing to propose"
                 echo "Nothing was written, so there is nothing to propose." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
               N_FILES=$(wc -l < "$CHANGED" | tr -d ' ')
-              N_RUNS=$(git rev-list --count "origin/${GITHUB_REF_NAME}..HEAD" 2>/dev/null || echo 1)
+              N_RUNS=$(git rev-list --count "origin/${PC_BRANCH}..HEAD" 2>/dev/null || echo 1)
               TITLE="docs(specs): descriptions for ${N_FILES} spec(s), written by a model"
               {
                 echo "This pull request carries descriptions a model wrote for **${N_FILES} spec file(s)**, across ${N_RUNS} commit(s) of one documentation run. Each sentence is in the diff."
@@ -4830,7 +5122,7 @@ jobs:
                 git commit -q -m "Predictable Code fix for ${PC_TARGET} (work in progress)" \
                   -m "Not finished: the run's time ran out and the fix continues in a new run." \
                   -m "Predictable-Fix-Attempt: ${PC_ATTEMPT}" \
-                  -m "Predictable-Fix-Base: ${PC_FIX_BASE:-$GITHUB_SHA}"
+                  -m "Predictable-Fix-Base: ${PC_FIX_BASE:-$PC_SHA}"
                 STALE=$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)
                 push_or_explain --force-with-lease="${BRANCH}:${STALE}"
               fi
@@ -4838,6 +5130,18 @@ jobs:
                 echo "### Continuing in a new run"
                 echo
                 echo "The fix for \`${PC_TARGET}\` is not verified yet and this run's time is up. Its work so far is on \`${BRANCH}\` (no pull request is opened for it), and the next run of this fix continues from there."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # NOT A DEFECT (v103, #3360): the agent showed the finding cannot happen and reported it
+            # to Predictable — the DRIVER decided it, from the report's acceptance and an analysis of
+            # code left as it was. Nothing is proposed, rightly, and the run SUCCEEDS: the Control
+            # Center that dispatched it records the judgment and files a report the fix carried.
+            if [ "$FIX_OUTCOME" = "false-positive" ]; then
+              {
+                echo "### Not a defect — reported to Predictable"
+                echo
+                echo "The agent showed \`${PC_TARGET}\` is not a defect and reported it to Predictable, so the code was left as it was and nothing is proposed."
               } >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
@@ -4875,7 +5179,7 @@ jobs:
             # one measurement of the change set it can rest an `applied` verdict on.
             git diff --cached --numstat > "${RUNNER_TEMP}/pc-fix-numstat.txt"
             git commit -m "Predictable Code fix for ${PC_TARGET}" \
-              -m "Produced by ${TAG} on ${GITHUB_SHA} by ${MADE_BY}."
+              -m "Produced by ${TAG} on ${PC_SHA} by ${MADE_BY}."
 
             # ────────────────────────────────────────────────────────────────────────
             # AN AGENT FIX IS VERIFIED BEFORE ANYTHING LEAVES THIS RUNNER.
@@ -4907,10 +5211,10 @@ jobs:
               # branch's entry (publishing nothing, but writing the files), and it could edit them.
               # The committed entry is put back and anything untracked in it removed; what stays is
               # the ignored build cache, which is keyed by the content it was built from.
-              BASE_ENTRY=".predictable-code/${GITHUB_REF_NAME}"
+              BASE_ENTRY=".predictable-code/${PC_BRANCH}"
               FIX_ENTRY=".predictable-code/${BRANCH}"
-              git -C .predictable-code checkout -q -- "${GITHUB_REF_NAME}" 2>/dev/null || true
-              git -C .predictable-code clean -q -f -d -- "${GITHUB_REF_NAME}" 2>/dev/null || true
+              git -C .predictable-code checkout -q -- "${PC_BRANCH}" 2>/dev/null || true
+              git -C .predictable-code clean -q -f -d -- "${PC_BRANCH}" 2>/dev/null || true
               if [ ! -e "${FIX_ENTRY}/.analysis.json" ] && [ -d "$BASE_ENTRY" ]; then
                 mkdir -p "$FIX_ENTRY"
                 cp -R "${BASE_ENTRY}/." "${FIX_ENTRY}/"
@@ -4972,7 +5276,7 @@ jobs:
               # autofix's target is a batch, whose defects the Control Center lists beside it.
               PC_WHY=""
               if [ "${PC_COMMAND}" != "autofix" ]; then
-                PC_WHY=$(cat ".predictable-code/${GITHUB_REF_NAME}/.predictable-code/specs/.data/defects/"*/*.json 2>/dev/null \
+                PC_WHY=$(cat ".predictable-code/${PC_BRANCH}/.predictable-code/specs/.data/defects/"*/*.json 2>/dev/null \
                   | jq -r --arg key "${PC_FINDING:-$PC_TARGET}" '.rows[]? | .finding? // empty
                       | select((.fqn + "|" + (.vc // .category // "")) == $key) | .message // empty' 2>/dev/null \
                   | sed -n 1p || true)
@@ -4981,13 +5285,13 @@ jobs:
                 echo "## Why"
                 echo
                 if [ "${PC_COMMAND}" = "autofix" ]; then
-                  echo "The analysis of \`${GITHUB_REF_NAME}\` reports the defects of autofix batch \`${PC_TARGET}\`, each with an edit it decided would remove it; the Control Center lists each defect with the analysis's sentence about it."
+                  echo "The analysis of \`${PC_BRANCH}\` reports the defects of autofix batch \`${PC_TARGET}\`, each with an edit it decided would remove it; the Control Center lists each defect with the analysis's sentence about it."
                 elif [ -n "$PC_WHY" ]; then
-                  echo "The analysis of \`${GITHUB_REF_NAME}\` reports \`${PC_FINDING:-$PC_TARGET}\`:"
+                  echo "The analysis of \`${PC_BRANCH}\` reports \`${PC_FINDING:-$PC_TARGET}\`:"
                   echo
                   printf '%s\n' "$PC_WHY" | sed 's/^/> /'
                 else
-                  echo "The analysis of \`${GITHUB_REF_NAME}\` reports \`${PC_FINDING:-$PC_TARGET}\`; its sentence is on the finding in the Control Center."
+                  echo "The analysis of \`${PC_BRANCH}\` reports \`${PC_FINDING:-$PC_TARGET}\`; its sentence is on the finding in the Control Center."
                 fi
                 echo
                 echo "## What changed"
@@ -4998,9 +5302,9 @@ jobs:
                 echo
                 echo "${HOW}"
                 echo
-                echo "The finding still stands on \`${GITHUB_REF_NAME}\` until this merges."
+                echo "The finding still stands on \`${PC_BRANCH}\` until this merges."
               } > /tmp/pc-fix-body.md
-              # BASED ON THE BRANCH THIS RAN ON (`open_pull_request` sends `${GITHUB_REF_NAME}`),
+              # BASED ON THE BRANCH THIS RAN ON (`open_pull_request` sends `${PC_BRANCH}`),
               # which is the one the fix branch was cut from.
               if [ "${PC_COMMAND}" = "autofix" ]; then
                 open_pull_request "$BRANCH" "Predictable Code autofix (${PC_TARGET})" /tmp/pc-fix-body.md
@@ -5025,7 +5329,7 @@ jobs:
             # `branch` are the fix branch's, and the record says which attempt it answers and what
             # that attempt changed (`PREDICTABLE_ANALYSIS_FIX`).
             PC_FIX_JSON=$(jq -cRn \
-              --arg attempt "${PC_ATTEMPT:-}" --arg finding "${PC_TARGET}" --arg base "${GITHUB_REF_NAME}" \
+              --arg attempt "${PC_ATTEMPT:-}" --arg finding "${PC_TARGET}" --arg base "${PC_BRANCH}" \
               '{attempt: (if $attempt == "" then null else $attempt end), finding: $finding, base: $base,
                 changed: [inputs | split("\t") | select(length >= 3)
                   | {path: (.[2:] | join("\t")), added: ((.[0] | tonumber?) // 0), removed: ((.[1] | tonumber?) // 0)}]}' \
@@ -5049,11 +5353,11 @@ jobs:
           # checked here is the outcome — origin's database records THIS commit as this branch's
           # analysis — and the run says so, or says why not.
           # ──────────────────────────────────────────────────────────────────────────
-          DATA_BRANCH=predictable-code-database
+          DATA_BRANCH="${PREDICTABLE_DATABASE_BRANCH}"
           DATA_REF="refs/remotes/origin/${DATA_BRANCH}"
           # WHOSE ANALYSIS THIS IS: the branch the run was dispatched on, or — for an agent fix,
           # which set it above — the fix branch it committed to (#2240).
-          PC_ANALYSED_BRANCH="${PC_ANALYSED_BRANCH:-${GITHUB_REF_NAME}}"
+          PC_ANALYSED_BRANCH="${PC_ANALYSED_BRANCH:-${PC_BRANCH}}"
           ANALYSED=$(git rev-parse HEAD)
           git fetch -q --no-tags origin "+refs/heads/${DATA_BRANCH}:${DATA_REF}" 2>/dev/null || true
           RECORDED=$(git show "${DATA_REF}:${PC_ANALYSED_BRANCH}/.analysis.json" 2>/dev/null \
