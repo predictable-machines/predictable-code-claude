@@ -1,0 +1,30 @@
+{
+  "id": "20261218105456-pull-request-opened-30-629f",
+  "event": {
+    "kind": "pull-request-opened",
+    "number": 30,
+    "title": "Update the Predictable Code workflow to v120",
+    "author": "predictable-code-staging[bot]",
+    "url": "https://github.com/predictable-machines/predictable-code-claude/pull/30",
+    "ref": "predictable/update-sync-workflow-v120",
+    "sha": "65c47b445fcdff013580a9ac1d4c32fda24670b0",
+    "body": "This brings the Predictable Code workflow already in this repository up to version 120 from version 119.\n\n**Nothing about the permissions or the compute model changes.** It still runs on your\nrunner, on your account, commits its analysis only to the `predictable-code-database-staging`\nbranch, and still stores no secret of ours. Deleting the file still turns everything off.\n\n**It replaces the file.** If you edited it — a bigger `runner:`, a `heap_mb` — that edit is\nin this diff. Keep it: re-apply your change on this branch before merging, and the next\nupdate will leave it alone, because updates are decided by the version stamp and never by\ncomparing the text.\n\n<!-- predictable-code:auto-merge on method=squash -->\n",
+    "defaultBranch": "main"
+  },
+  "state": "not-acted",
+  "reason": "Pull request opened is not an event the agent reacts to",
+  "instructions": {
+    "agent": "",
+    "person": ""
+  },
+  "labels": null,
+  "openPullRequests": null,
+  "notices": [],
+  "messages": [],
+  "actions": [],
+  "title": null,
+  "summary": null,
+  "runUrl": null,
+  "startedAt": "2026-12-18T10:54:56.740Z",
+  "updatedAt": "2026-12-18T10:54:56.740Z"
+}
