@@ -25,6 +25,12 @@ rm -f "$stdin_json" 2>/dev/null || true
 # Only self-configure on a brand-new session; resume/compact already have state.
 [ "$src" = "startup" ] || exit 0
 
+# A session a Predictable driver started owns its project: no sync, nothing said.
+if pc_driver_session; then
+  pc_log SessionStart session-sync driver-session
+  exit 0
+fi
+
 project="$(pc_project_dir)"
 bin="$(pc_predictable_bin)"
 
@@ -106,6 +112,22 @@ notify_sync_done() { # verdict-file
 # database is refused with one line naming `predictable migrate`), and the next
 # status-context or Stop hook says it: to the agent as context, to the user once.
 verdict_file="$(pc_last_verdict_file)"
+sync_cmd="$bin"
+[ -x "$bin" ] || sync_cmd="predictable"
+
+# A CHECK ONLY WHEN ONE IS OWED: the analysis on file is this checkout's (same commit, no
+# source changed since) → nothing is started, and the agent is told so once, so it does not
+# start one either. Otherwise the reason it is owed travels with the instruction below.
+if ! owed_because="$(pc_sync_owed)"; then
+  pc_log SessionStart session-sync not-owed
+  if pc_have_jq; then
+    jq -n \
+      --arg context "Predictable Code's analysis on file is this checkout's (same commit, no source changed since), so no check was started. Run \`$sync_cmd sync --json\` only after the code changes." \
+      '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
+  fi
+  exit 0
+fi
+
 run_first_sync() {
   tmp="$verdict_file.tmp.$$"
   err="$(pc_stderr_file)"
@@ -143,13 +165,11 @@ fi
 # a visible shell AND gives the agent a completion notification to react to.
 # Instructed HERE, not via the lock beacon, because the beacon races the
 # check's duration (a fast check can finish before the first prompt).
-sync_cmd="$bin"
-[ -x "$bin" ] || sync_cmd="predictable"
 if pc_have_jq; then
   # No `systemMessage`: it renders as an alarm (`pc_verdict_alarms`), and the status
   # line already says "syncing".
   jq -n \
-    --arg context "A Predictable Code spec check was just started in the background (detached from a hook, so it has no visible shell). On your FIRST turn this session, before other tool calls, start \`$sync_cmd sync --json\` as a BACKGROUND shell task and keep working — never block a turn on it. The project sync lock makes it attach to the running check (one pipeline, shared result; if the check already finished it re-checks incrementally and fast). Its shell is the user's window into the sync, and its completion notification is your cue to briefly report the verdict (verified/violated counts and findings)." \
+    --arg context "A Predictable Code spec check was just started in the background because $owed_because (detached from a hook, so it has no visible shell). On your FIRST turn this session, before other tool calls, start \`$sync_cmd sync --json\` as a BACKGROUND shell task and keep working — never block a turn on it. The project sync lock makes it attach to the running check (one pipeline, shared result; if the check already finished it re-checks incrementally and fast). Its shell is the user's window into the sync, and its completion notification is your cue to briefly report the verdict (verified/violated counts and findings)." \
     '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
 else
   pc_emit_context SessionStart "Predictable Code is syncing the project in the background."

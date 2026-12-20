@@ -20,7 +20,7 @@ fresh_data() {
   # — a `STUB_FAIL=1` four tests up turned a deny case into an infra-error
   # allow, and the test read as a broken gate rather than a leaked variable.
   unset STUB_FAIL STUB_VERDICT STUB_SESSION_OUT STUB_STDERR STUB_EXIT PREDICTABLE_SESSION_ID \
-    STUB_FIXCHECK PREDICTABLE_FIX_TARGET PREDICTABLE_FIX_PATH
+    STUB_FIXCHECK PREDICTABLE_FIX_TARGET PREDICTABLE_FIX_PATH PREDICTABLE_AGENT_DEPTH
   DATA=$(mktemp -d)
   export CLAUDE_PLUGIN_DATA="$DATA"
   PROJ=$(mktemp -d)
@@ -553,6 +553,87 @@ STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 
 rc=1
 [ "$CODE" -eq 0 ] && [ ! -f "$DATA/last-verdict.json" ] && rc=0
 check "SessionStart non-git dir -> no-op (never scaffold)" "$rc" "verdict=$([ -f "$DATA/last-verdict.json" ] && echo yes || echo no)"
+
+echo "== session-sync fires only when a check is owed =="
+
+# A session a Predictable driver started (PREDICTABLE_AGENT_DEPTH set): no sync, nothing said.
+fresh_data
+git -C "$CLAUDE_PROJECT_DIR" init -q 2>/dev/null || true
+PREDICTABLE_AGENT_DEPTH=1 STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ ! -f "$DATA/last-verdict.json" ] && [ -z "$OUT" ] && rc=0
+check "SessionStart in a driver's session -> no sync, nothing said" "$rc" "exit $CODE out=$OUT"
+PREDICTABLE_AGENT_DEPTH=1 run_hook status-context.sh user-prompt-submit.json
+rc=1
+[ "$CODE" -eq 0 ] && [ -z "$OUT" ] && rc=0
+check "status-context in a driver's session -> silent" "$rc" "out=$OUT"
+PREDICTABLE_AGENT_DEPTH=1 STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" run_hook sync-run.sh stop.json
+rc=1
+[ "$CODE" -eq 0 ] && [ ! -f "$DATA/last-verdict.json" ] && rc=0
+check "Stop in a driver's session -> no turn-end sync" "$rc" "exit $CODE"
+
+# The analysis on file is this checkout's (same commit, clean tree): no sync, the agent told once.
+owed_setup() { # analysed-commit-or-empty
+  fresh_data
+  rm -rf "$CLAUDE_PROJECT_DIR/.git" "$CLAUDE_PROJECT_DIR/.predictable-code" 2>/dev/null || true
+  git -C "$CLAUDE_PROJECT_DIR" init -q 2>/dev/null || true
+  printf 'x\n' >"$CLAUDE_PROJECT_DIR/source.txt"
+  git -C "$CLAUDE_PROJECT_DIR" add source.txt >/dev/null 2>&1
+  git -C "$CLAUDE_PROJECT_DIR" -c user.email=t@t -c user.name=t commit -q -m one >/dev/null 2>&1
+  mkdir -p "$CLAUDE_PROJECT_DIR/.predictable-code"
+  if [ -n "$1" ]; then
+    printf '{"analysedCommit":"%s","analysedAt":"2026-12-12T00:00:00Z"}\n' "$1" >"$CLAUDE_PROJECT_DIR/.predictable-code/.analysis.json"
+  fi
+}
+owed_setup "$(git -C "$CLAUDE_PROJECT_DIR" rev-parse HEAD 2>/dev/null)"
+owed_setup "$(git -C "$CLAUDE_PROJECT_DIR" rev-parse HEAD)"
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ ! -f "$DATA/last-verdict.json" ] && contains "$OUT" 'no check was started' && rc=0
+check "analysis of HEAD, clean tree -> no sync, the agent told" "$rc" "exit $CODE out=$OUT"
+
+# Another commit on file: a check is owed, and the instruction says why.
+owed_setup "0000000000000000000000000000000000000000"
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ -f "$DATA/last-verdict.json" ] && contains "$OUT" 'because the analysis on file is of 0000000' && rc=0
+check "analysis of another commit -> sync, saying why" "$rc" "exit $CODE out=$OUT"
+
+# Source changed since: owed.
+owed_setup "$(git -C "$CLAUDE_PROJECT_DIR" rev-parse HEAD)"
+printf 'y\n' >>"$CLAUDE_PROJECT_DIR/source.txt"
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ -f "$DATA/last-verdict.json" ] && contains "$OUT" 'because source changed since the analysis' && rc=0
+check "source changed since the analysis -> sync, saying why" "$rc" "exit $CODE out=$OUT"
+
+# A new untracked source file counts as a change; the plugin's own .claude/ does not.
+owed_setup "$(git -C "$CLAUDE_PROJECT_DIR" rev-parse HEAD)"
+mkdir -p "$CLAUDE_PROJECT_DIR/.claude" && printf '{}' >"$CLAUDE_PROJECT_DIR/.claude/settings.local.json"
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ ! -f "$DATA/last-verdict.json" ] && rc=0
+check "only .claude/ written since -> still no sync" "$rc" "exit $CODE"
+printf 'z\n' >"$CLAUDE_PROJECT_DIR/new.txt"
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ -f "$DATA/last-verdict.json" ] && rc=0
+check "a new source file since -> sync" "$rc" "exit $CODE"
+
+# No analysis on file at all: owed (the case every earlier session-sync test exercises).
+owed_setup ""
+STUB_VERDICT="$ROOT/fixtures/verdict-inSync.json" PREDICTABLE_SYNC_FOREGROUND=1 \
+  run_hook session-sync.sh session-start.json
+rc=1
+[ "$CODE" -eq 0 ] && [ -f "$DATA/last-verdict.json" ] && contains "$OUT" 'because no analysis on file' && rc=0
+check "no analysis on file -> sync, saying why" "$rc" "exit $CODE out=$OUT"
+rm -rf "$CLAUDE_PROJECT_DIR/.git" "$CLAUDE_PROJECT_DIR/.predictable-code" "$CLAUDE_PROJECT_DIR/source.txt" "$CLAUDE_PROJECT_DIR/new.txt" "$CLAUDE_PROJECT_DIR/.claude" 2>/dev/null || true
 
 echo "== metric counts analysis findings =="
 
